@@ -24,9 +24,9 @@ from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 def generate_key(key_type):
     if key_type == "rsa":
-        return rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        return rsa.generate_private_key(public_exponent=65537, key_size=3072)
     if key_type == "ec":
-        return ec.generate_private_key(ec.SECP256R1())
+        return ec.generate_private_key(ec.SECP384R1())
     raise ValueError(f"unknown key type {key_type!r}")
 
 
@@ -67,7 +67,7 @@ def build_ca(key, days):
             ),
             critical=True,
         )
-        .sign(key, hashes.SHA256())
+        .sign(key, hashes.SHA384())
     )
 
 
@@ -104,7 +104,7 @@ def build_client(client_key, ca_key, ca_cert, days):
         .add_extension(
             x509.ExtendedKeyUsage([ExtendedKeyUsageOID.CLIENT_AUTH]), critical=False
         )
-        .sign(ca_key, hashes.SHA256())
+        .sign(ca_key, hashes.SHA384())
     )
 
 

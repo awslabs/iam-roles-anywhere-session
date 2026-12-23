@@ -19,11 +19,11 @@ def _build_certificate(
     """Build a short-lived certificate for *key*.
 
     Self-signed unless *issuer_key* is given. *hash_algorithm* defaults to
-    SHA-256.
+    SHA-384.
     """
     issuer_key = issuer_key or key
     if hash_algorithm is None:
-        hash_algorithm = hashes.SHA256()
+        hash_algorithm = hashes.SHA384()
     subject = issuer = x509.Name(
         [
             x509.NameAttribute(NameOID.COUNTRY_NAME, "FR"),
@@ -68,12 +68,12 @@ def _public_bytes(cert):
 
 @pytest.fixture(scope="session")
 def rsa_key():
-    return rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    return rsa.generate_private_key(public_exponent=65537, key_size=3072)
 
 
 @pytest.fixture(scope="session")
 def ec_key():
-    return ec.generate_private_key(ec.SECP256R1())
+    return ec.generate_private_key(ec.SECP384R1())
 
 
 @pytest.fixture(scope="session")
@@ -105,11 +105,11 @@ def ec_pem(ec_key, ec_cert):
 
 
 @pytest.fixture(scope="session")
-def rsa_pem_sha384_issuer(rsa_key):
-    """RSA leaf whose certificate signature uses SHA-384."""
-    issuer_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+def rsa_pem_sha512_issuer(rsa_key):
+    """RSA leaf whose certificate signature uses SHA-512, not the default."""
+    issuer_key = rsa.generate_private_key(public_exponent=65537, key_size=3072)
     cert = _build_certificate(
-        rsa_key, issuer_key=issuer_key, hash_algorithm=hashes.SHA384()
+        rsa_key, issuer_key=issuer_key, hash_algorithm=hashes.SHA512()
     )
     return _public_bytes(cert), _private_bytes(rsa_key)
 

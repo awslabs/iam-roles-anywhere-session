@@ -222,9 +222,9 @@ def test_signature_verifies_against_certificate(request, material):
     verify_request_signature(signer.certificate.public_key(), signature, string_to_sign)
 
 
-def test_algorithm_ignores_the_issuer_signature(rsa_pem_sha384_issuer):
+def test_algorithm_ignores_the_issuer_signature(rsa_pem_sha512_issuer):
     """The algorithm follows the leaf key, not the hash the CA signed it with."""
-    cert_pem, key_pem = rsa_pem_sha384_issuer
+    cert_pem, key_pem = rsa_pem_sha512_issuer
     signer = build_signer(cert_pem, key_pem)
     signed, string_to_sign = sign(signer)
 
