@@ -20,7 +20,18 @@ import json
 import logging
 from datetime import datetime, timezone
 from functools import lru_cache
-from typing import Dict, List, Literal, Optional, TypedDict, Union
+from typing import (
+    TYPE_CHECKING,
+    Callable,
+    Dict,
+    List,
+    Literal,
+    NamedTuple,
+    Optional,
+    Tuple,
+    TypedDict,
+    Union,
+)
 from urllib.parse import urlsplit
 
 from boto3.session import Session
@@ -46,6 +57,26 @@ from .exceptions import (
     UnsupportedFipsEndpointError,
     UnsupportedPrivateKeyError,
 )
+
+if TYPE_CHECKING:
+    from cryptography.hazmat.primitives.asymmetric.types import PrivateKeyTypes
+
+try:
+    from cryptography.hazmat.primitives.asymmetric.mldsa import (
+        MLDSA44PrivateKey,
+        MLDSA65PrivateKey,
+        MLDSA87PrivateKey,
+    )
+
+    _MLDSA_PRIVATE_KEY_TYPES: Tuple[type, ...] = (
+        MLDSA44PrivateKey,
+        MLDSA65PrivateKey,
+        MLDSA87PrivateKey,
+    )
+except ImportError:
+    # cryptography < 47 has no ML-DSA, and therefore cannot load an ML-DSA key
+    # either, so no key reaching _signing_scheme() can be one.
+    _MLDSA_PRIVATE_KEY_TYPES = ()
 
 log = logging.getLogger(__name__)
 
@@ -113,6 +144,61 @@ class AdditionalProxyConfig(TypedDict, total=False):
 #: Arbitrary key/value pairs describing the calling workload, sent as
 #: ``instanceProperties``. Requires ``requireInstanceProperties`` on the profile.
 InstanceProperties = Dict[str, str]
+
+_PrivateKeyType = Literal["RSA", "ECDSA", "MLDSA"]
+
+
+class _SigningScheme(NamedTuple):
+    """How a given private key type signs the StringToSign."""
+
+    key_type: _PrivateKeyType
+    algorithm: str
+    sign: Callable[[bytes], bytes]
+
+
+def _signing_scheme(private_key: "PrivateKeyTypes") -> _SigningScheme:
+    """Select the request signing scheme for a private key.
+
+    Each supported key type is matched explicitly, and any other type is
+    rejected instead of being signed as whichever type is the fallback.
+
+    The scheme is determined by the end-entity key alone. The hash in the
+    certificate's own signature was chosen by the issuing CA and says nothing
+    about how this request must be signed; it is absent entirely for ML-DSA
+    issuers.
+
+    Args:
+        private_key: The loaded private key bound to the signing certificate.
+
+    Raises:
+        UnsupportedPrivateKeyError: The key is not RSA, EC or ML-DSA.
+
+    Returns:
+        _SigningScheme: Key type, ``Authorization`` algorithm and signer.
+    """
+
+    if isinstance(private_key, RSAPrivateKey):
+        return _SigningScheme(
+            "RSA",
+            "AWS4-X509-RSA-SHA256",
+            lambda data: private_key.sign(data, PKCS1v15(), SHA256()),
+        )
+    if isinstance(private_key, EllipticCurvePrivateKey):
+        return _SigningScheme(
+            "ECDSA",
+            "AWS4-X509-ECDSA-SHA256",
+            lambda data: private_key.sign(data, ECDSA(SHA256())),
+        )
+    if isinstance(private_key, _MLDSA_PRIVATE_KEY_TYPES):
+        # Pure ML-DSA (FIPS 204 Algorithm 2) with an empty context string. The
+        # service documents neither a pre-hash nor a context for this scheme.
+        return _SigningScheme(
+            "MLDSA", "AWS4-X509-MLDSA", lambda data: private_key.sign(data)
+        )
+    raise UnsupportedPrivateKeyError(
+        f"Unsupported private key type {type(private_key).__name__}: "
+        "must be RSA, EC or ML-DSA."
+    )
 
 
 def _set_header(request: AWSRequest, name: str, value: str) -> None:
@@ -520,6 +606,7 @@ class IAMRolesAnywhereSigner(SigV4Auth):
         self.private_key = self.__load_private_key(
             private_key, self.private_key_passphrase
         )
+        self._scheme = _signing_scheme(self.private_key)
 
         super().__init__(
             credentials=None, service_name=service_name, region_name=region
@@ -558,16 +645,7 @@ class IAMRolesAnywhereSigner(SigV4Auth):
         return request
 
     def signature(self, string_to_sign: str, _=None) -> str:
-        if isinstance(self.private_key, RSAPrivateKey):
-            return self.private_key.sign(
-                data=(string_to_sign).encode("utf-8"),
-                padding=PKCS1v15(),
-                algorithm=SHA256(),
-            ).hex()
-        else:
-            return self.private_key.sign(
-                (string_to_sign).encode("utf-8"), ECDSA(SHA256())
-            ).hex()
+        return self._scheme.sign(string_to_sign.encode("utf-8")).hex()
 
     def scope(self, request: AWSRequest) -> str:
         scope = []
@@ -670,40 +748,30 @@ class IAMRolesAnywhereSigner(SigV4Auth):
     @staticmethod
     def __load_private_key(
         private_key: Union[str, bytes], passphrase: Optional[bytes] = None
-    ) -> Union[RSAPrivateKey, EllipticCurvePrivateKey]:
+    ) -> "PrivateKeyTypes":
         """Load the private key
+
+        Whether the key type is usable is decided by :func:`_signing_scheme`.
 
         Args:
             private_key (Union[str, bytes]): Representation of the private key in PEM format.
             passphrase (Optional[bytes]): Passphrase protecting the key, if any.
 
-        Raises:
-            UnsupportedPrivateKeyError: The key is neither RSA nor elliptic curve.
-
         Returns:
-            Union[RSAPrivateKey, EllipticCurvePrivateKey]: the loaded private key
+            PrivateKeyTypes: the loaded private key
         """
         if isinstance(private_key, bytes):
-            loaded_pk = serialization.load_pem_private_key(
-                private_key, password=passphrase
+            return serialization.load_pem_private_key(private_key, password=passphrase)
+
+        with open(private_key, "rb") as pk_file:
+            return serialization.load_pem_private_key(
+                pk_file.read(), password=passphrase
             )
-        else:
-            with open(private_key, "rb") as pk_file:
-                loaded_pk = serialization.load_pem_private_key(
-                    pk_file.read(), password=passphrase
-                )
-        if not isinstance(loaded_pk, (RSAPrivateKey, EllipticCurvePrivateKey)):
-            raise UnsupportedPrivateKeyError(
-                "Unsupported private key type: Must be RSA or ECDSA."
-            )
-        return loaded_pk
 
     @property
-    def private_key_type(self) -> Literal["RSA", "ECDSA"]:
-        return (
-            "ECDSA" if isinstance(self.private_key, EllipticCurvePrivateKey) else "RSA"
-        )
+    def private_key_type(self) -> _PrivateKeyType:
+        return self._scheme.key_type
 
     @property
     def algorithm(self) -> str:
-        return f"AWS4-X509-{self.private_key_type}-{self.certificate.signature_hash_algorithm.name.upper()}"
+        return self._scheme.algorithm

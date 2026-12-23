@@ -6,15 +6,43 @@ Material is generated per-session in memory and written only under pytest's
 
 from datetime import datetime, timedelta, timezone
 
+import cryptography
 import pytest
 from cryptography import x509
+from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
 from cryptography.x509.oid import NameOID
 
+try:
+    from cryptography.hazmat.primitives.asymmetric import mldsa
+except ImportError:
+    mldsa = None
+    MLDSA_PRIVATE_KEYS = MLDSA_PUBLIC_KEYS = ()
+else:
+    MLDSA_PRIVATE_KEYS = (
+        mldsa.MLDSA44PrivateKey,
+        mldsa.MLDSA65PrivateKey,
+        mldsa.MLDSA87PrivateKey,
+    )
+    MLDSA_PUBLIC_KEYS = (
+        mldsa.MLDSA44PublicKey,
+        mldsa.MLDSA65PublicKey,
+        mldsa.MLDSA87PublicKey,
+    )
 
-def _build_certificate(key, common_name="myfake_org.com"):
-    """Self-sign a short-lived certificate for *key*."""
+
+def _build_certificate(
+    key, common_name="myfake_org.com", issuer_key=None, hash_algorithm=None
+):
+    """Build a short-lived certificate for *key*.
+
+    Self-signed unless *issuer_key* is given. *hash_algorithm* defaults to
+    SHA-384, or to none for an ML-DSA issuer, which signs the TBS directly.
+    """
+    issuer_key = issuer_key or key
+    if hash_algorithm is None and not isinstance(issuer_key, MLDSA_PRIVATE_KEYS):
+        hash_algorithm = hashes.SHA384()
     subject = issuer = x509.Name(
         [
             x509.NameAttribute(NameOID.COUNTRY_NAME, "FR"),
@@ -36,7 +64,7 @@ def _build_certificate(key, common_name="myfake_org.com"):
         .add_extension(
             x509.SubjectAlternativeName([x509.DNSName("localhost")]), critical=False
         )
-        .sign(key, hashes.SHA256())
+        .sign(issuer_key, hash_algorithm)
     )
 
 
@@ -59,12 +87,12 @@ def _public_bytes(cert):
 
 @pytest.fixture(scope="session")
 def rsa_key():
-    return rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    return rsa.generate_private_key(public_exponent=65537, key_size=3072)
 
 
 @pytest.fixture(scope="session")
 def ec_key():
-    return ec.generate_private_key(ec.SECP256R1())
+    return ec.generate_private_key(ec.SECP384R1())
 
 
 @pytest.fixture(scope="session")
@@ -93,6 +121,63 @@ def rsa_pem(rsa_key, rsa_cert):
 def ec_pem(ec_key, ec_cert):
     """(certificate_pem, private_key_pem) for the elliptic curve material."""
     return _public_bytes(ec_cert), _private_bytes(ec_key)
+
+
+@pytest.fixture(scope="session")
+def mldsa_x509():
+    """The mldsa module, skipping when this cryptography cannot use ML-DSA.
+
+    The module appeared in cryptography 47, OpenSSL backends gained it in 48,
+    and X.509 certificates carrying ML-DSA keys or signatures need 49.
+    """
+    if mldsa is None or int(cryptography.__version__.split(".")[0]) < 49:
+        pytest.skip(f"cryptography {cryptography.__version__} lacks ML-DSA X.509")
+    try:
+        # Before cryptography 52 added is_supported(), a backend without
+        # ML-DSA only reports it when asked for a key.
+        mldsa.MLDSA44PrivateKey.generate()
+    except UnsupportedAlgorithm:
+        pytest.skip("the cryptography backend does not support ML-DSA")
+    return mldsa
+
+
+def _mldsa_pem(key_class):
+    """(certificate_pem, private_key_pem) for a self-signed ML-DSA leaf."""
+    key = key_class.generate()
+    return _public_bytes(_build_certificate(key)), _private_bytes(key)
+
+
+@pytest.fixture(scope="session")
+def mldsa44_pem(mldsa_x509):
+    return _mldsa_pem(mldsa_x509.MLDSA44PrivateKey)
+
+
+@pytest.fixture(scope="session")
+def mldsa65_pem(mldsa_x509):
+    return _mldsa_pem(mldsa_x509.MLDSA65PrivateKey)
+
+
+@pytest.fixture(scope="session")
+def mldsa87_pem(mldsa_x509):
+    return _mldsa_pem(mldsa_x509.MLDSA87PrivateKey)
+
+
+@pytest.fixture(scope="session")
+def rsa_pem_sha512_issuer(rsa_key):
+    """RSA leaf whose certificate signature uses SHA-512, not the default."""
+    issuer_key = rsa.generate_private_key(public_exponent=65537, key_size=3072)
+    cert = _build_certificate(
+        rsa_key, issuer_key=issuer_key, hash_algorithm=hashes.SHA512()
+    )
+    return _public_bytes(cert), _private_bytes(rsa_key)
+
+
+@pytest.fixture(scope="session")
+def rsa_pem_mldsa_issuer(rsa_key, mldsa_x509):
+    """RSA leaf issued by an ML-DSA-65 CA, so its certificate has no hash."""
+    issuer_key = mldsa_x509.MLDSA65PrivateKey.generate()
+    cert = _build_certificate(rsa_key, issuer_key=issuer_key)
+    return _public_bytes(cert), _private_bytes(rsa_key)
 
 
 @pytest.fixture(scope="session")

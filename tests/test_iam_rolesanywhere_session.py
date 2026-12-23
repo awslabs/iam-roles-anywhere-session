@@ -8,7 +8,7 @@ import pytest
 from botocore.awsrequest import AWSRequest
 
 import iam_rolesanywhere_session
-from conftest import ARNS
+from conftest import ARNS, MLDSA_PUBLIC_KEYS
 from iam_rolesanywhere_session import (
     MAX_SESSION_DURATION,
     MIN_SESSION_DURATION,
@@ -125,6 +125,14 @@ def test_unsupported_private_key_type(rsa_pem, ed25519_pem):
         )
 
 
+def test_unsupported_private_key_error_names_the_type(rsa_pem, ed25519_pem):
+    cert_pem, _ = rsa_pem
+    with pytest.raises(UnsupportedPrivateKeyError, match="Ed25519PrivateKey"):
+        IAMRolesAnywhereSession(
+            **ARNS, certificate=cert_pem, private_key=ed25519_pem, region="eu-central-1"
+        )
+
+
 def test_unsupported_private_key_is_still_a_type_error(rsa_pem, ed25519_pem):
     """v2 raised a bare TypeError here; existing handlers must keep working."""
     cert_pem, _ = rsa_pem
@@ -164,28 +172,52 @@ def sign(signer, url="https://rolesanywhere.eu-central-1.amazonaws.com/sessions"
     return request, captured["string_to_sign"]
 
 
-@pytest.mark.parametrize("material,expected", [("rsa_pem", "RSA"), ("ec_pem", "ECDSA")])
-def test_algorithm_matches_key_type(request, material, expected):
+KEY_MATERIALS = [
+    ("rsa_pem", "RSA", "AWS4-X509-RSA-SHA256"),
+    ("ec_pem", "ECDSA", "AWS4-X509-ECDSA-SHA256"),
+    ("mldsa44_pem", "MLDSA", "AWS4-X509-MLDSA"),
+    ("mldsa65_pem", "MLDSA", "AWS4-X509-MLDSA"),
+    ("mldsa87_pem", "MLDSA", "AWS4-X509-MLDSA"),
+]
+
+
+def verify_request_signature(public_key, signature, string_to_sign):
+    """Verify *signature* the way IAM Roles Anywhere does for each key type."""
+    from cryptography.hazmat.primitives.asymmetric.ec import (
+        ECDSA,
+        EllipticCurvePublicKey,
+    )
+    from cryptography.hazmat.primitives.asymmetric.padding import PKCS1v15
+    from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey
+    from cryptography.hazmat.primitives.hashes import SHA256
+
+    data = string_to_sign.encode("utf-8")
+    if isinstance(public_key, RSAPublicKey):
+        public_key.verify(signature, data, PKCS1v15(), SHA256())
+    elif isinstance(public_key, EllipticCurvePublicKey):
+        public_key.verify(signature, data, ECDSA(SHA256()))
+    elif isinstance(public_key, MLDSA_PUBLIC_KEYS):
+        # Pure ML-DSA, empty context: a non-empty one would not verify here.
+        public_key.verify(signature, data)
+    else:
+        pytest.fail(f"no verifier for {type(public_key).__name__}")
+
+
+@pytest.mark.parametrize("material,key_type,algorithm", KEY_MATERIALS)
+def test_algorithm_matches_key_type(request, material, key_type, algorithm):
     cert_pem, key_pem = request.getfixturevalue(material)
     signer = build_signer(cert_pem, key_pem)
-    assert signer.private_key_type == expected
-    assert signer.algorithm == f"AWS4-X509-{expected}-SHA256"
+    assert signer.private_key_type == key_type
+    assert signer.algorithm == algorithm
 
 
-@pytest.mark.parametrize("material", ["rsa_pem", "ec_pem"])
+@pytest.mark.parametrize("material", [m for m, _, _ in KEY_MATERIALS])
 def test_signature_verifies_against_certificate(request, material):
     """The emitted signature must validate under the certificate's public key.
 
     This is the test that would have caught a malformed canonical request or a
     mismatched signing algorithm.
     """
-    from cryptography.hazmat.primitives.asymmetric.ec import (
-        ECDSA,
-        EllipticCurvePublicKey,
-    )
-    from cryptography.hazmat.primitives.asymmetric.padding import PKCS1v15
-    from cryptography.hazmat.primitives.hashes import SHA256
-
     cert_pem, key_pem = request.getfixturevalue(material)
     signer = build_signer(cert_pem, key_pem)
     signed, string_to_sign = sign(signer)
@@ -193,17 +225,29 @@ def test_signature_verifies_against_certificate(request, material):
     signature = bytes.fromhex(
         signed.headers["Authorization"].split("Signature=")[1].strip()
     )
-    public_key = signer.certificate.public_key()
-    if isinstance(public_key, EllipticCurvePublicKey):
-        public_key.verify(signature, string_to_sign.encode("utf-8"), ECDSA(SHA256()))
-    else:
-        public_key.verify(
-            signature, string_to_sign.encode("utf-8"), PKCS1v15(), SHA256()
-        )
+    verify_request_signature(signer.certificate.public_key(), signature, string_to_sign)
 
 
-def test_authorization_header_structure(rsa_pem):
-    cert_pem, key_pem = rsa_pem
+@pytest.mark.parametrize("material", ["rsa_pem_sha512_issuer", "rsa_pem_mldsa_issuer"])
+def test_algorithm_ignores_the_issuer_signature(request, material):
+    """The algorithm follows the leaf key, not the hash the CA signed it with."""
+    cert_pem, key_pem = request.getfixturevalue(material)
+    signer = build_signer(cert_pem, key_pem)
+    signed, string_to_sign = sign(signer)
+
+    assert signer.algorithm == "AWS4-X509-RSA-SHA256"
+    assert string_to_sign.split("\n")[0] == "AWS4-X509-RSA-SHA256"
+    signature = bytes.fromhex(
+        signed.headers["Authorization"].split("Signature=")[1].strip()
+    )
+    verify_request_signature(signer.certificate.public_key(), signature, string_to_sign)
+
+
+@pytest.mark.parametrize(
+    "material,expected_algorithm", [(m, a) for m, _, a in KEY_MATERIALS]
+)
+def test_authorization_header_structure(request, material, expected_algorithm):
+    cert_pem, key_pem = request.getfixturevalue(material)
     signer = build_signer(cert_pem, key_pem)
     signed, _ = sign(signer)
 
@@ -213,7 +257,7 @@ def test_authorization_header_structure(rsa_pem):
         "Credential="
     ).split("/")
 
-    assert algorithm == "AWS4-X509-RSA-SHA256"
+    assert algorithm == expected_algorithm
     assert serial == str(signer.certificate.serial_number)
     assert date == signed.context["timestamp"][0:8]
     assert (region, service, terminator) == (

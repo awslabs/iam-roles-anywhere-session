@@ -10,6 +10,8 @@ directory, which .gitignore excludes.
 
     python3 make_certs.py --key-type rsa
     python3 make_certs.py --key-type ec --out-dir ./ec
+    python3 make_certs.py --key-type mldsa65 --out-dir ./mldsa65
+    python3 make_certs.py --key-type rsa --ca-key-type mldsa65 --out-dir ./mixed
 """
 
 import argparse
@@ -21,11 +23,32 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
+MLDSA_KEY_TYPES = ("mldsa44", "mldsa65", "mldsa87")
+KEY_TYPES = ["rsa", "ec", *MLDSA_KEY_TYPES]
+
 
 def generate_key(key_type):
     if key_type == "rsa":
-        return rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    return ec.generate_private_key(ec.SECP256R1())
+        return rsa.generate_private_key(public_exponent=65537, key_size=3072)
+    if key_type == "ec":
+        return ec.generate_private_key(ec.SECP384R1())
+    if key_type in MLDSA_KEY_TYPES:
+        # Imported on demand so RSA and EC keep working on cryptography < 49,
+        # the first release able to put ML-DSA in a certificate.
+        from cryptography.hazmat.primitives.asymmetric import mldsa
+
+        key_class = {
+            "mldsa44": mldsa.MLDSA44PrivateKey,
+            "mldsa65": mldsa.MLDSA65PrivateKey,
+            "mldsa87": mldsa.MLDSA87PrivateKey,
+        }[key_type]
+        return key_class.generate()
+    raise ValueError(f"unknown key type {key_type!r}")
+
+
+def signature_hash(key_type):
+    """ML-DSA signs the TBSCertificate itself, so takes no separate hash."""
+    return None if key_type in MLDSA_KEY_TYPES else hashes.SHA384()
 
 
 def name(common_name):
@@ -38,7 +61,7 @@ def name(common_name):
     )
 
 
-def build_ca(key, days):
+def build_ca(key, key_type, days):
     """Self-sign a CA certificate. This PEM becomes the trust anchor bundle."""
     subject = name("iam-ra-smoketest-ca")
     now = datetime.now(timezone.utc)
@@ -65,11 +88,11 @@ def build_ca(key, days):
             ),
             critical=True,
         )
-        .sign(key, hashes.SHA256())
+        .sign(key, signature_hash(key_type))
     )
 
 
-def build_client(client_key, ca_key, ca_cert, days):
+def build_client(client_key, ca_key, ca_key_type, ca_cert, days):
     """Issue an end-entity certificate for the workload.
 
     IAM Roles Anywhere requires `digitalSignature` key usage and the
@@ -102,7 +125,7 @@ def build_client(client_key, ca_key, ca_cert, days):
         .add_extension(
             x509.ExtendedKeyUsage([ExtendedKeyUsageOID.CLIENT_AUTH]), critical=False
         )
-        .sign(ca_key, hashes.SHA256())
+        .sign(ca_key, signature_hash(ca_key_type))
     )
 
 
@@ -125,9 +148,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--key-type",
-        choices=["rsa", "ec"],
+        choices=KEY_TYPES,
         default="rsa",
-        help="Key algorithm. Use both in turn to cover each signing path.",
+        help="Client key algorithm. Use each in turn to cover every signing path.",
+    )
+    parser.add_argument(
+        "--ca-key-type",
+        choices=KEY_TYPES,
+        help="CA key algorithm, to test mixed chains. Defaults to --key-type.",
     )
     parser.add_argument("--days", type=int, default=7, help="Validity in days.")
     parser.add_argument(
@@ -137,13 +165,14 @@ def main():
         help="Where to write the PEM files.",
     )
     args = parser.parse_args()
+    ca_key_type = args.ca_key_type or args.key_type
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
-    ca_key = generate_key(args.key_type)
-    ca_cert = build_ca(ca_key, args.days)
+    ca_key = generate_key(ca_key_type)
+    ca_cert = build_ca(ca_key, ca_key_type, args.days)
     client_key = generate_key(args.key_type)
-    client_cert = build_client(client_key, ca_key, ca_cert, args.days)
+    client_cert = build_client(client_key, ca_key, ca_key_type, ca_cert, args.days)
 
     paths = {
         "ca.key": (write_key, ca_key),
@@ -154,7 +183,10 @@ def main():
     for filename, (writer, obj) in paths.items():
         writer(args.out_dir / filename, obj)
 
-    print(f"Wrote {args.key_type.upper()} test material to {args.out_dir}:")
+    print(
+        f"Wrote {args.key_type.upper()} client / {ca_key_type.upper()} CA "
+        f"test material to {args.out_dir}:"
+    )
     print("  ca.pem      -> trust anchor bundle (terraform reads this)")
     print("  client.pem  -> certificate for the session")
     print("  client.key  -> private key for the session")

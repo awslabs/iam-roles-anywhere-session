@@ -16,6 +16,7 @@ This package implements the algorithm described here: <https://docs.aws.amazon.c
 - Python 3.9 or later
 - Creation and configuration of a trust anchor. See [documentation](https://docs.aws.amazon.com/rolesanywhere/latest/userguide/getting-started.html)
 - Valid X.509 certificate, private key, and optionally a certificate chain file associated with your trust anchor
+- An RSA, EC or ML-DSA private key. ML-DSA needs `cryptography` 48 or later with an ML-DSA capable backend, such as the published wheels or a build against OpenSSL 3.5 or later. See [Use an ML-DSA certificate](usage.md#use-an-ml-dsa-certificate)
 
 ## Install
 
