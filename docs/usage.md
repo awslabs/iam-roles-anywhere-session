@@ -79,6 +79,34 @@ s3 = roles_anywhere_session.client("s3")
 print(s3.list_buckets())
 ```
 
+## Use an ML-DSA certificate
+
+ML-DSA-44, ML-DSA-65 and ML-DSA-87 keys work like RSA and EC keys. The request
+signing scheme follows the end-entity key alone, so the algorithm of the CA that
+issued the certificate does not matter here.
+
+```python
+roles_anywhere_session = IAMRolesAnywhereSession(
+    ...,
+    certificate='mldsa-certificate.pem',
+    private_key='mldsa-privkey.pem',
+).get_session()
+```
+
+This needs `cryptography` 48 or later with an ML-DSA capable backend: the
+published wheels qualify, as does a build against OpenSSL 3.5 or later.
+
+`cryptography` only loads an ML-DSA private key stored as its seed, the
+PKCS#8 `seed` form from RFC 9881. `openssl genpkey` writes both the seed and
+the expanded key by default, which fails to load. Convert such a key once:
+
+```bash
+openssl pkey -in privkey.pem -provparam ml-dsa.output_formats=seed-only -out privkey-seed.pem
+```
+
+A key stored in expanded form only has no seed to recover, and has to be
+replaced.
+
 ## Get Frozen Credentials
 
 ```python

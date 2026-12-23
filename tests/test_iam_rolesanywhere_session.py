@@ -8,7 +8,7 @@ import pytest
 from botocore.awsrequest import AWSRequest
 
 import iam_rolesanywhere_session
-from conftest import ARNS
+from conftest import ARNS, MLDSA_PUBLIC_KEYS
 from iam_rolesanywhere_session import (
     MAX_SESSION_DURATION,
     MIN_SESSION_DURATION,
@@ -175,6 +175,9 @@ def sign(signer, url="https://rolesanywhere.eu-central-1.amazonaws.com/sessions"
 KEY_MATERIALS = [
     ("rsa_pem", "RSA", "AWS4-X509-RSA-SHA256"),
     ("ec_pem", "ECDSA", "AWS4-X509-ECDSA-SHA256"),
+    ("mldsa44_pem", "MLDSA", "AWS4-X509-MLDSA"),
+    ("mldsa65_pem", "MLDSA", "AWS4-X509-MLDSA"),
+    ("mldsa87_pem", "MLDSA", "AWS4-X509-MLDSA"),
 ]
 
 
@@ -193,6 +196,9 @@ def verify_request_signature(public_key, signature, string_to_sign):
         public_key.verify(signature, data, PKCS1v15(), SHA256())
     elif isinstance(public_key, EllipticCurvePublicKey):
         public_key.verify(signature, data, ECDSA(SHA256()))
+    elif isinstance(public_key, MLDSA_PUBLIC_KEYS):
+        # Pure ML-DSA, empty context: a non-empty one would not verify here.
+        public_key.verify(signature, data)
     else:
         pytest.fail(f"no verifier for {type(public_key).__name__}")
 
@@ -222,9 +228,10 @@ def test_signature_verifies_against_certificate(request, material):
     verify_request_signature(signer.certificate.public_key(), signature, string_to_sign)
 
 
-def test_algorithm_ignores_the_issuer_signature(rsa_pem_sha512_issuer):
+@pytest.mark.parametrize("material", ["rsa_pem_sha512_issuer", "rsa_pem_mldsa_issuer"])
+def test_algorithm_ignores_the_issuer_signature(request, material):
     """The algorithm follows the leaf key, not the hash the CA signed it with."""
-    cert_pem, key_pem = rsa_pem_sha512_issuer
+    cert_pem, key_pem = request.getfixturevalue(material)
     signer = build_signer(cert_pem, key_pem)
     signed, string_to_sign = sign(signer)
 

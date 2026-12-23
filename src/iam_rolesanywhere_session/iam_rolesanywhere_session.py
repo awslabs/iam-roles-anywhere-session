@@ -28,6 +28,7 @@ from typing import (
     Literal,
     NamedTuple,
     Optional,
+    Tuple,
     TypedDict,
     Union,
 )
@@ -59,6 +60,23 @@ from .exceptions import (
 
 if TYPE_CHECKING:
     from cryptography.hazmat.primitives.asymmetric.types import PrivateKeyTypes
+
+try:
+    from cryptography.hazmat.primitives.asymmetric.mldsa import (
+        MLDSA44PrivateKey,
+        MLDSA65PrivateKey,
+        MLDSA87PrivateKey,
+    )
+
+    _MLDSA_PRIVATE_KEY_TYPES: Tuple[type, ...] = (
+        MLDSA44PrivateKey,
+        MLDSA65PrivateKey,
+        MLDSA87PrivateKey,
+    )
+except ImportError:
+    # cryptography < 47 has no ML-DSA, and therefore cannot load an ML-DSA key
+    # either, so no key reaching _signing_scheme() can be one.
+    _MLDSA_PRIVATE_KEY_TYPES = ()
 
 log = logging.getLogger(__name__)
 
@@ -127,7 +145,7 @@ class AdditionalProxyConfig(TypedDict, total=False):
 #: ``instanceProperties``. Requires ``requireInstanceProperties`` on the profile.
 InstanceProperties = Dict[str, str]
 
-_PrivateKeyType = Literal["RSA", "ECDSA"]
+_PrivateKeyType = Literal["RSA", "ECDSA", "MLDSA"]
 
 
 class _SigningScheme(NamedTuple):
@@ -146,13 +164,14 @@ def _signing_scheme(private_key: "PrivateKeyTypes") -> _SigningScheme:
 
     The scheme is determined by the end-entity key alone. The hash in the
     certificate's own signature was chosen by the issuing CA and says nothing
-    about how this request must be signed.
+    about how this request must be signed; it is absent entirely for ML-DSA
+    issuers.
 
     Args:
         private_key: The loaded private key bound to the signing certificate.
 
     Raises:
-        UnsupportedPrivateKeyError: The key is neither RSA nor EC.
+        UnsupportedPrivateKeyError: The key is not RSA, EC or ML-DSA.
 
     Returns:
         _SigningScheme: Key type, ``Authorization`` algorithm and signer.
@@ -170,9 +189,15 @@ def _signing_scheme(private_key: "PrivateKeyTypes") -> _SigningScheme:
             "AWS4-X509-ECDSA-SHA256",
             lambda data: private_key.sign(data, ECDSA(SHA256())),
         )
+    if isinstance(private_key, _MLDSA_PRIVATE_KEY_TYPES):
+        # Pure ML-DSA (FIPS 204 Algorithm 2) with an empty context string. The
+        # service documents neither a pre-hash nor a context for this scheme.
+        return _SigningScheme(
+            "MLDSA", "AWS4-X509-MLDSA", lambda data: private_key.sign(data)
+        )
     raise UnsupportedPrivateKeyError(
         f"Unsupported private key type {type(private_key).__name__}: "
-        "must be RSA or EC."
+        "must be RSA, EC or ML-DSA."
     )
 
 

@@ -55,6 +55,12 @@ To cover the elliptic curve signing path as well, regenerate with
 `--key-type ec` and re-apply: the trust anchor bundle changes, so Terraform
 replaces it.
 
+`--key-type mldsa44`, `mldsa65` or `mldsa87` covers ML-DSA in the same way, and
+needs `cryptography` 49 or later to build the certificates. `--ca-key-type`
+issues the client certificate from a CA of another algorithm, for example
+`--key-type rsa --ca-key-type mldsa65` for an RSA client under an ML-DSA trust
+anchor.
+
 ## Cleaning up
 
 ```bash

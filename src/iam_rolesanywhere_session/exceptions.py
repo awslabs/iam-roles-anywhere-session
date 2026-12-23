@@ -35,7 +35,7 @@ class CredentialsRetrievalError(IAMRolesAnywhereError):
 
 
 class UnsupportedPrivateKeyError(IAMRolesAnywhereError, TypeError):
-    """Raised when the supplied private key is neither RSA nor elliptic curve.
+    """Raised when the supplied private key is not RSA, elliptic curve or ML-DSA.
 
     Also inherits :class:`TypeError` so that callers written against v2, which
     raised a bare ``TypeError`` here, keep working.
