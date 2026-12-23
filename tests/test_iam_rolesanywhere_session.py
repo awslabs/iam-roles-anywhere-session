@@ -125,6 +125,14 @@ def test_unsupported_private_key_type(rsa_pem, ed25519_pem):
         )
 
 
+def test_unsupported_private_key_error_names_the_type(rsa_pem, ed25519_pem):
+    cert_pem, _ = rsa_pem
+    with pytest.raises(UnsupportedPrivateKeyError, match="Ed25519PrivateKey"):
+        IAMRolesAnywhereSession(
+            **ARNS, certificate=cert_pem, private_key=ed25519_pem, region="eu-central-1"
+        )
+
+
 def test_unsupported_private_key_is_still_a_type_error(rsa_pem, ed25519_pem):
     """v2 raised a bare TypeError here; existing handlers must keep working."""
     cert_pem, _ = rsa_pem
@@ -164,6 +172,25 @@ def sign(signer, url="https://rolesanywhere.eu-central-1.amazonaws.com/sessions"
     return request, captured["string_to_sign"]
 
 
+def verify_request_signature(public_key, signature, string_to_sign):
+    """Verify *signature* the way IAM Roles Anywhere does for each key type."""
+    from cryptography.hazmat.primitives.asymmetric.ec import (
+        ECDSA,
+        EllipticCurvePublicKey,
+    )
+    from cryptography.hazmat.primitives.asymmetric.padding import PKCS1v15
+    from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey
+    from cryptography.hazmat.primitives.hashes import SHA256
+
+    data = string_to_sign.encode("utf-8")
+    if isinstance(public_key, RSAPublicKey):
+        public_key.verify(signature, data, PKCS1v15(), SHA256())
+    elif isinstance(public_key, EllipticCurvePublicKey):
+        public_key.verify(signature, data, ECDSA(SHA256()))
+    else:
+        pytest.fail(f"no verifier for {type(public_key).__name__}")
+
+
 @pytest.mark.parametrize("material,expected", [("rsa_pem", "RSA"), ("ec_pem", "ECDSA")])
 def test_algorithm_matches_key_type(request, material, expected):
     cert_pem, key_pem = request.getfixturevalue(material)
@@ -179,13 +206,6 @@ def test_signature_verifies_against_certificate(request, material):
     This is the test that would have caught a malformed canonical request or a
     mismatched signing algorithm.
     """
-    from cryptography.hazmat.primitives.asymmetric.ec import (
-        ECDSA,
-        EllipticCurvePublicKey,
-    )
-    from cryptography.hazmat.primitives.asymmetric.padding import PKCS1v15
-    from cryptography.hazmat.primitives.hashes import SHA256
-
     cert_pem, key_pem = request.getfixturevalue(material)
     signer = build_signer(cert_pem, key_pem)
     signed, string_to_sign = sign(signer)
@@ -193,13 +213,7 @@ def test_signature_verifies_against_certificate(request, material):
     signature = bytes.fromhex(
         signed.headers["Authorization"].split("Signature=")[1].strip()
     )
-    public_key = signer.certificate.public_key()
-    if isinstance(public_key, EllipticCurvePublicKey):
-        public_key.verify(signature, string_to_sign.encode("utf-8"), ECDSA(SHA256()))
-    else:
-        public_key.verify(
-            signature, string_to_sign.encode("utf-8"), PKCS1v15(), SHA256()
-        )
+    verify_request_signature(signer.certificate.public_key(), signature, string_to_sign)
 
 
 def test_authorization_header_structure(rsa_pem):
