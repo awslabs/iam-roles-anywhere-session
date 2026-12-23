@@ -134,6 +134,7 @@ class _SigningScheme(NamedTuple):
     """How a given private key type signs the StringToSign."""
 
     key_type: _PrivateKeyType
+    algorithm: str
     sign: Callable[[bytes], bytes]
 
 
@@ -143,6 +144,10 @@ def _signing_scheme(private_key: "PrivateKeyTypes") -> _SigningScheme:
     Each supported key type is matched explicitly, and any other type is
     rejected instead of being signed as whichever type is the fallback.
 
+    The scheme is determined by the end-entity key alone. The hash in the
+    certificate's own signature was chosen by the issuing CA and says nothing
+    about how this request must be signed.
+
     Args:
         private_key: The loaded private key bound to the signing certificate.
 
@@ -150,16 +155,20 @@ def _signing_scheme(private_key: "PrivateKeyTypes") -> _SigningScheme:
         UnsupportedPrivateKeyError: The key is neither RSA nor EC.
 
     Returns:
-        _SigningScheme: Key type and signer.
+        _SigningScheme: Key type, ``Authorization`` algorithm and signer.
     """
 
     if isinstance(private_key, RSAPrivateKey):
         return _SigningScheme(
-            "RSA", lambda data: private_key.sign(data, PKCS1v15(), SHA256())
+            "RSA",
+            "AWS4-X509-RSA-SHA256",
+            lambda data: private_key.sign(data, PKCS1v15(), SHA256()),
         )
     if isinstance(private_key, EllipticCurvePrivateKey):
         return _SigningScheme(
-            "ECDSA", lambda data: private_key.sign(data, ECDSA(SHA256()))
+            "ECDSA",
+            "AWS4-X509-ECDSA-SHA256",
+            lambda data: private_key.sign(data, ECDSA(SHA256())),
         )
     raise UnsupportedPrivateKeyError(
         f"Unsupported private key type {type(private_key).__name__}: "
@@ -740,4 +749,4 @@ class IAMRolesAnywhereSigner(SigV4Auth):
 
     @property
     def algorithm(self) -> str:
-        return f"AWS4-X509-{self.private_key_type}-{self.certificate.signature_hash_algorithm.name.upper()}"
+        return self._scheme.algorithm

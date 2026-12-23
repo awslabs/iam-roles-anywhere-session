@@ -172,6 +172,12 @@ def sign(signer, url="https://rolesanywhere.eu-central-1.amazonaws.com/sessions"
     return request, captured["string_to_sign"]
 
 
+KEY_MATERIALS = [
+    ("rsa_pem", "RSA", "AWS4-X509-RSA-SHA256"),
+    ("ec_pem", "ECDSA", "AWS4-X509-ECDSA-SHA256"),
+]
+
+
 def verify_request_signature(public_key, signature, string_to_sign):
     """Verify *signature* the way IAM Roles Anywhere does for each key type."""
     from cryptography.hazmat.primitives.asymmetric.ec import (
@@ -191,15 +197,15 @@ def verify_request_signature(public_key, signature, string_to_sign):
         pytest.fail(f"no verifier for {type(public_key).__name__}")
 
 
-@pytest.mark.parametrize("material,expected", [("rsa_pem", "RSA"), ("ec_pem", "ECDSA")])
-def test_algorithm_matches_key_type(request, material, expected):
+@pytest.mark.parametrize("material,key_type,algorithm", KEY_MATERIALS)
+def test_algorithm_matches_key_type(request, material, key_type, algorithm):
     cert_pem, key_pem = request.getfixturevalue(material)
     signer = build_signer(cert_pem, key_pem)
-    assert signer.private_key_type == expected
-    assert signer.algorithm == f"AWS4-X509-{expected}-SHA256"
+    assert signer.private_key_type == key_type
+    assert signer.algorithm == algorithm
 
 
-@pytest.mark.parametrize("material", ["rsa_pem", "ec_pem"])
+@pytest.mark.parametrize("material", [m for m, _, _ in KEY_MATERIALS])
 def test_signature_verifies_against_certificate(request, material):
     """The emitted signature must validate under the certificate's public key.
 
@@ -216,8 +222,25 @@ def test_signature_verifies_against_certificate(request, material):
     verify_request_signature(signer.certificate.public_key(), signature, string_to_sign)
 
 
-def test_authorization_header_structure(rsa_pem):
-    cert_pem, key_pem = rsa_pem
+def test_algorithm_ignores_the_issuer_signature(rsa_pem_sha384_issuer):
+    """The algorithm follows the leaf key, not the hash the CA signed it with."""
+    cert_pem, key_pem = rsa_pem_sha384_issuer
+    signer = build_signer(cert_pem, key_pem)
+    signed, string_to_sign = sign(signer)
+
+    assert signer.algorithm == "AWS4-X509-RSA-SHA256"
+    assert string_to_sign.split("\n")[0] == "AWS4-X509-RSA-SHA256"
+    signature = bytes.fromhex(
+        signed.headers["Authorization"].split("Signature=")[1].strip()
+    )
+    verify_request_signature(signer.certificate.public_key(), signature, string_to_sign)
+
+
+@pytest.mark.parametrize(
+    "material,expected_algorithm", [(m, a) for m, _, a in KEY_MATERIALS]
+)
+def test_authorization_header_structure(request, material, expected_algorithm):
+    cert_pem, key_pem = request.getfixturevalue(material)
     signer = build_signer(cert_pem, key_pem)
     signed, _ = sign(signer)
 
@@ -227,7 +250,7 @@ def test_authorization_header_structure(rsa_pem):
         "Credential="
     ).split("/")
 
-    assert algorithm == "AWS4-X509-RSA-SHA256"
+    assert algorithm == expected_algorithm
     assert serial == str(signer.certificate.serial_number)
     assert date == signed.context["timestamp"][0:8]
     assert (region, service, terminator) == (

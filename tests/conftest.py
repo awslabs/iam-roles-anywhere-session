@@ -13,8 +13,17 @@ from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
 from cryptography.x509.oid import NameOID
 
 
-def _build_certificate(key, common_name="myfake_org.com"):
-    """Self-sign a short-lived certificate for *key*."""
+def _build_certificate(
+    key, common_name="myfake_org.com", issuer_key=None, hash_algorithm=None
+):
+    """Build a short-lived certificate for *key*.
+
+    Self-signed unless *issuer_key* is given. *hash_algorithm* defaults to
+    SHA-256.
+    """
+    issuer_key = issuer_key or key
+    if hash_algorithm is None:
+        hash_algorithm = hashes.SHA256()
     subject = issuer = x509.Name(
         [
             x509.NameAttribute(NameOID.COUNTRY_NAME, "FR"),
@@ -36,7 +45,7 @@ def _build_certificate(key, common_name="myfake_org.com"):
         .add_extension(
             x509.SubjectAlternativeName([x509.DNSName("localhost")]), critical=False
         )
-        .sign(key, hashes.SHA256())
+        .sign(issuer_key, hash_algorithm)
     )
 
 
@@ -93,6 +102,16 @@ def rsa_pem(rsa_key, rsa_cert):
 def ec_pem(ec_key, ec_cert):
     """(certificate_pem, private_key_pem) for the elliptic curve material."""
     return _public_bytes(ec_cert), _private_bytes(ec_key)
+
+
+@pytest.fixture(scope="session")
+def rsa_pem_sha384_issuer(rsa_key):
+    """RSA leaf whose certificate signature uses SHA-384."""
+    issuer_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    cert = _build_certificate(
+        rsa_key, issuer_key=issuer_key, hash_algorithm=hashes.SHA384()
+    )
+    return _public_bytes(cert), _private_bytes(rsa_key)
 
 
 @pytest.fixture(scope="session")
