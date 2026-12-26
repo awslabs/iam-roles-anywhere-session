@@ -32,6 +32,7 @@ from botocore.exceptions import BotoCoreError
 from botocore.httpsession import URLLib3Session
 from botocore.loaders import create_loader
 from botocore.session import get_session as get_botocore_session
+from botocore.utils import validate_region_name
 from cryptography import x509
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import serialization
@@ -181,10 +182,17 @@ def _resolve_endpoint(
         UnsupportedFipsEndpointError: FIPS was requested in a region without a
             FIPS endpoint. botocore would otherwise synthesise a hostname that
             does not resolve.
+        botocore.exceptions.InvalidRegionError: ``region_name`` is not a valid
+            region name, and so must not become part of a hostname.
 
     Returns:
         str: Hostname to call, without scheme or path.
     """
+
+    # region_name becomes part of the hostname, so anything that is not a
+    # region name, such as "evil.example/x", must stop here, before any code
+    # path can build a URL from it.
+    validate_region_name(region_name)
 
     if use_fips_endpoint:
         supported = _fips_regions(service_name)

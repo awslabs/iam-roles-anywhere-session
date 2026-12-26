@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 from botocore.awsrequest import AWSRequest
+from botocore.exceptions import InvalidRegionError
 
 import iam_rolesanywhere_session
 from conftest import ARNS
@@ -333,6 +334,14 @@ def test_signing_twice_does_not_duplicate_headers(rsa_pem):
 )
 def test_default_endpoint_is_partition_aware(rsa_pem, region, expected):
     assert make_session(rsa_pem, region=region).endpoint == expected
+
+
+@pytest.mark.parametrize("region", ["evil.example/x", "evil.example#", "eu west 1"])
+def test_invalid_region_never_reaches_the_hostname(rsa_pem, region):
+    """None of these is a region name; "evil.example/x" used to send
+    CreateSession to rolesanywhere.evil.example."""
+    with pytest.raises(InvalidRegionError):
+        make_session(rsa_pem, region=region)
 
 
 def test_fips_endpoint_is_resolved(rsa_pem):
