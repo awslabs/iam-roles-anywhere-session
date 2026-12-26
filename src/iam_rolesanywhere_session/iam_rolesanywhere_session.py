@@ -159,6 +159,19 @@ def _fips_regions(service_name: str) -> frozenset:
     return frozenset(regions)
 
 
+def _fips_configured() -> bool:
+    """Whether botocore configuration enables FIPS endpoints.
+
+    Reads ``AWS_USE_FIPS_ENDPOINT`` and the profile's ``use_fips_endpoint``,
+    the settings every botocore client honours.
+
+    Returns:
+        bool: FIPS endpoints are enabled.
+    """
+
+    return bool(get_botocore_session().get_config_variable("use_fips_endpoint"))
+
+
 @lru_cache(maxsize=None)
 def _resolve_endpoint(
     service_name: str, region_name: str, use_fips_endpoint: bool = False
@@ -175,6 +188,9 @@ def _resolve_endpoint(
         service_name (str): Service identifier, normally ``rolesanywhere``.
         region_name (str): Region in which IAM Roles Anywhere is configured.
         use_fips_endpoint (bool): Request the FIPS 140-3 validated endpoint.
+            botocore configuration is not consulted here: the caller folds in
+            :func:`_fips_configured`, so that FIPS enabled either way passes
+            the region check below.
 
     Raises:
         UnsupportedFipsEndpointError: FIPS was requested in a region without a
@@ -209,14 +225,7 @@ def _resolve_endpoint(
     # A signed client walks the default credential chain as it is created,
     # and that chain runs the profile's credential_process. When that process
     # is built on this package, it would start itself again, without bound.
-    #
-    # Only set use_fips_endpoint when FIPS is explicitly requested, so that the
-    # AWS_USE_FIPS_ENDPOINT environment variable and shared config keep working.
-    config = (
-        Config(signature_version=UNSIGNED, use_fips_endpoint=True)
-        if use_fips_endpoint
-        else Config(signature_version=UNSIGNED)
-    )
+    config = Config(signature_version=UNSIGNED, use_fips_endpoint=use_fips_endpoint)
     client = get_botocore_session().create_client(
         service_name, region_name=region_name, config=config
     )
@@ -330,7 +339,7 @@ class IAMRolesAnywhereSession:
         self.region_name = region
         self.service_name = service_name
         self.endpoint = endpoint or _resolve_endpoint(
-            service_name, region, use_fips_endpoint
+            service_name, region, use_fips_endpoint or _fips_configured()
         )
 
         # Optional session attributes

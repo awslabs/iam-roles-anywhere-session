@@ -507,6 +507,33 @@ def test_missing_service_data_is_reported(
         make_session(rsa_pem, region=region, use_fips_endpoint=use_fips_endpoint)
 
 
+@pytest.fixture(params=["environment", "shared config"])
+def fips_configured(request, aws_config, monkeypatch):
+    """FIPS enabled the way every botocore client picks it up, not by argument."""
+    if request.param == "environment":
+        monkeypatch.setenv("AWS_USE_FIPS_ENDPOINT", "true")
+    else:
+        aws_config.write_text("[default]\nuse_fips_endpoint = true\n")
+
+
+def test_configured_fips_endpoint_is_resolved(rsa_pem, fips_configured):
+    session = make_session(rsa_pem, region="us-east-1")
+    assert session.endpoint == "rolesanywhere-fips.us-east-1.amazonaws.com"
+
+
+def test_configured_fips_in_a_region_without_a_fips_endpoint_is_rejected(
+    rsa_pem, fips_configured
+):
+    with pytest.raises(UnsupportedFipsEndpointError):
+        make_session(rsa_pem, region="eu-central-1")
+
+
+def test_explicit_endpoint_reads_no_configuration(rsa_pem, aws_config, monkeypatch):
+    monkeypatch.setenv("AWS_PROFILE", "missing")
+    session = make_session(rsa_pem, endpoint="rolesanywhere.example")
+    assert session.endpoint == "rolesanywhere.example"
+
+
 # --------------------------------------------------------------------------
 # Session duration
 # --------------------------------------------------------------------------
