@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 from botocore.awsrequest import AWSRequest
-from botocore.exceptions import InvalidRegionError
+from botocore.exceptions import InvalidRegionError, ProfileNotFound
 
 import iam_rolesanywhere_session
 from conftest import ARNS
@@ -460,6 +460,17 @@ def test_endpoint_resolution_does_not_run_credential_process(
 
     assert session.endpoint == expected
     assert not ran.exists(), "credential_process ran during endpoint resolution"
+
+
+def test_missing_profile_is_reported(rsa_pem, aws_config, monkeypatch):
+    monkeypatch.setenv("AWS_PROFILE", "missing")
+    with pytest.raises(ProfileNotFound):
+        make_session(rsa_pem)
+
+
+def test_unknown_service_falls_back_to_the_commercial_suffix(rsa_pem, aws_config):
+    session = make_session(rsa_pem, service_name="nosuchservice")
+    assert session.endpoint == "nosuchservice.eu-central-1.amazonaws.com"
 
 
 # --------------------------------------------------------------------------
