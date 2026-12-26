@@ -1,5 +1,6 @@
 """Behavioural tests for session construction and credential retrieval."""
 
+import itertools
 import json
 import logging
 import os
@@ -9,7 +10,12 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 from botocore.awsrequest import AWSRequest
-from botocore.exceptions import InvalidRegionError, ProfileNotFound, UnknownServiceError
+from botocore.exceptions import (
+    InvalidConfigError,
+    InvalidRegionError,
+    ProfileNotFound,
+    UnknownServiceError,
+)
 from botocore.loaders import Loader
 
 import iam_rolesanywhere_session
@@ -567,6 +573,172 @@ def test_explicit_endpoint_reads_no_configuration(rsa_pem, aws_config, monkeypat
     monkeypatch.setenv("AWS_PROFILE", "missing")
     session = make_session(rsa_pem, endpoint="rolesanywhere.example")
     assert session.endpoint == "rolesanywhere.example"
+
+
+SERVICES_SECTION = "\n[services ra]\nrolesanywhere =\n  endpoint_url = https://service-config.example\n"
+
+
+def write_endpoint_config(aws_config, profile_endpoint=False, services_section=False):
+    """Shared config with the profile-wide and/or services-section endpoint."""
+    text = "[default]\n"
+    if profile_endpoint:
+        text += "endpoint_url = https://profile-config.example\n"
+    if services_section:
+        text += "services = ra\n" + SERVICES_SECTION
+    aws_config.write_text(text)
+
+
+@pytest.fixture(
+    params=[
+        "AWS_ENDPOINT_URL_ROLESANYWHERE",
+        "AWS_ENDPOINT_URL",
+        "services section",
+        "profile endpoint_url",
+    ]
+)
+def configure_endpoint(request, aws_config, monkeypatch):
+    """Configure an endpoint each way a botocore client reads one."""
+
+    def configure(url):
+        if request.param.startswith("AWS_"):
+            monkeypatch.setenv(request.param, url)
+        elif request.param == "services section":
+            aws_config.write_text(
+                "[default]\nservices = ra\n\n"
+                f"[services ra]\nrolesanywhere =\n  endpoint_url = {url}\n"
+            )
+        else:
+            aws_config.write_text(f"[default]\nendpoint_url = {url}\n")
+
+    return configure
+
+
+@pytest.mark.parametrize(
+    "url,expected",
+    [
+        (
+            "https://vpce-0123-abcd.rolesanywhere.eu-central-1.vpce.amazonaws.com",
+            "vpce-0123-abcd.rolesanywhere.eu-central-1.vpce.amazonaws.com",
+        ),
+        ("https://rolesanywhere.example:8443/", "rolesanywhere.example:8443"),
+        ("https://[2001:db8::1]:8443", "[2001:db8::1]:8443"),
+    ],
+)
+def test_configured_endpoint_is_used(rsa_pem, configure_endpoint, url, expected):
+    configure_endpoint(url)
+    assert make_session(rsa_pem).endpoint == expected
+
+
+def test_configured_endpoint_is_the_host_that_gets_signed(rsa_pem, configure_endpoint):
+    configure_endpoint("https://vpce.example")
+    session = make_session(rsa_pem)
+    stub = attach_stub(session, 200, credential_payload())
+    fetch_credentials(session)
+
+    sent = stub.sent[0]
+    assert sent.url == "https://vpce.example/sessions"
+    assert sent.headers["Host"] == "vpce.example"
+
+
+@pytest.mark.parametrize(
+    "url", ["rolesanywhere.example", "https://", "https://bad_host.example"]
+)
+def test_configured_endpoint_botocore_rejects_is_rejected(
+    rsa_pem, configure_endpoint, url
+):
+    """As when a botocore client is created with it."""
+    configure_endpoint(url)
+    with pytest.raises(ValueError):
+        make_session(rsa_pem)
+
+
+def test_configured_endpoints_follow_botocore_order(rsa_pem, aws_config, monkeypatch):
+    write_endpoint_config(aws_config, profile_endpoint=True, services_section=True)
+    monkeypatch.setenv("AWS_ENDPOINT_URL_ROLESANYWHERE", "https://service-env.example")
+    monkeypatch.setenv("AWS_ENDPOINT_URL", "https://global-env.example")
+    assert make_session(rsa_pem).endpoint == "service-env.example"
+
+    monkeypatch.delenv("AWS_ENDPOINT_URL_ROLESANYWHERE")
+    assert make_session(rsa_pem).endpoint == "global-env.example"
+
+    monkeypatch.delenv("AWS_ENDPOINT_URL")
+    assert make_session(rsa_pem).endpoint == "service-config.example"
+
+    write_endpoint_config(aws_config, profile_endpoint=True)
+    assert make_session(rsa_pem).endpoint == "profile-config.example"
+
+
+@pytest.mark.parametrize("present", list(itertools.product([False, True], repeat=4)))
+def test_configured_endpoint_lookup_matches_botocore(
+    rsa_pem, aws_config, monkeypatch, present
+):
+    """botocore's ConfiguredEndpointProvider is documented as private, so the
+    session reproduces its order; this keeps the two in step."""
+    from botocore.configprovider import ConfiguredEndpointProvider
+    from botocore.session import get_session
+
+    service_env, global_env, services_section, profile_endpoint = present
+    if service_env:
+        monkeypatch.setenv(
+            "AWS_ENDPOINT_URL_ROLESANYWHERE", "https://service-env.example"
+        )
+    if global_env:
+        monkeypatch.setenv("AWS_ENDPOINT_URL", "https://global-env.example")
+    write_endpoint_config(aws_config, profile_endpoint, services_section)
+
+    botocore_session = get_session()
+    expected = ConfiguredEndpointProvider(
+        botocore_session.full_config,
+        botocore_session.get_scoped_config(),
+        "rolesanywhere",
+    ).provide()
+
+    endpoint = make_session(rsa_pem).endpoint
+    if expected is None:
+        assert endpoint == "rolesanywhere.eu-central-1.amazonaws.com"
+    else:
+        assert f"https://{endpoint}" == expected
+
+
+def test_explicit_endpoint_takes_precedence(rsa_pem, configure_endpoint):
+    configure_endpoint("http://not-even-valid.example/base")
+    session = make_session(rsa_pem, endpoint="rolesanywhere.example")
+    assert session.endpoint == "rolesanywhere.example"
+
+
+def test_configured_endpoint_can_be_ignored(rsa_pem, configure_endpoint, monkeypatch):
+    configure_endpoint("https://vpce.example")
+    monkeypatch.setenv("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS", "true")
+    assert make_session(rsa_pem).endpoint == "rolesanywhere.eu-central-1.amazonaws.com"
+
+
+def test_profile_can_ignore_configured_endpoints(rsa_pem, aws_config, monkeypatch):
+    aws_config.write_text("[default]\nignore_configured_endpoint_urls = true\n")
+    monkeypatch.setenv("AWS_ENDPOINT_URL", "https://global-env.example")
+    assert make_session(rsa_pem).endpoint == "rolesanywhere.eu-central-1.amazonaws.com"
+
+
+def test_fips_does_not_apply_to_a_configured_endpoint(rsa_pem, configure_endpoint):
+    """As with the endpoint argument, and as in botocore clients."""
+    configure_endpoint("https://vpce.example")
+    session = make_session(rsa_pem, region="eu-central-1", use_fips_endpoint=True)
+    assert session.endpoint == "vpce.example"
+
+
+def test_missing_services_section_is_reported(rsa_pem, aws_config):
+    aws_config.write_text("[default]\nservices = nosuchsection\n")
+    with pytest.raises(InvalidConfigError):
+        make_session(rsa_pem)
+
+
+def test_missing_services_section_is_not_reached_past_an_environment_endpoint(
+    rsa_pem, aws_config, monkeypatch
+):
+    """botocore only looks at the services section when neither environment
+    variable is set."""
+    aws_config.write_text("[default]\nservices = nosuchsection\n")
+    monkeypatch.setenv("AWS_ENDPOINT_URL", "https://global-env.example")
+    assert make_session(rsa_pem).endpoint == "global-env.example"
 
 
 # --------------------------------------------------------------------------
