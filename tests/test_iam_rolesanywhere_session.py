@@ -2,6 +2,9 @@
 
 import json
 import logging
+import os
+import shlex
+import sys
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -20,6 +23,7 @@ from iam_rolesanywhere_session import (
     UnsupportedFipsEndpointError,
     UnsupportedPrivateKeyError,
 )
+from iam_rolesanywhere_session.iam_rolesanywhere_session import _resolve_endpoint
 
 ACCESS_KEY = "ASIAIOSFODNN7EXAMPLE"
 SECRET_KEY = "wJalrXUtnFEMIsecretEXAMPLEKEY"
@@ -398,6 +402,64 @@ def test_explicit_endpoint_is_the_host_that_gets_signed(rsa_pem):
     sent = stub.sent[0]
     assert sent.url == "https://rolesanywhere-fips.us-east-1.amazonaws.com/sessions"
     assert sent.headers["Host"] == "rolesanywhere-fips.us-east-1.amazonaws.com"
+
+
+@pytest.fixture
+def aws_config(tmp_path, monkeypatch):
+    """An empty shared config file that botocore reads instead of the user's.
+
+    Every AWS_* variable is dropped so that neither the developer's
+    environment nor CI can supply credentials or a profile, and the endpoint
+    cache is cleared so that resolution really runs.
+    """
+    for name in list(os.environ):
+        if name.startswith("AWS_"):
+            monkeypatch.delenv(name)
+    config = tmp_path / "aws-config"
+    config.write_text("")
+    credentials = tmp_path / "aws-credentials"
+    credentials.write_text("")
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(config))
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(credentials))
+
+    _resolve_endpoint.cache_clear()
+    yield config
+    _resolve_endpoint.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "region,use_fips_endpoint,expected",
+    [
+        ("eu-central-1", False, "rolesanywhere.eu-central-1.amazonaws.com"),
+        ("us-east-1", True, "rolesanywhere-fips.us-east-1.amazonaws.com"),
+    ],
+)
+def test_endpoint_resolution_does_not_run_credential_process(
+    rsa_pem, aws_config, tmp_path, region, use_fips_endpoint, expected
+):
+    """A credential_process built on this package must not be started again.
+
+    It would construct a session, start itself once more, and so on without
+    bound.
+    """
+    ran = tmp_path / "credential-process-ran"
+    helper = tmp_path / "credential_process.py"
+    helper.write_text(
+        "import json, pathlib, sys\n"
+        f"pathlib.Path({str(ran)!r}).touch()\n"
+        "json.dump({'Version': 1, 'AccessKeyId': 'AKID', 'SecretAccessKey': 'S'},"
+        " sys.stdout)\n"
+    )
+    aws_config.write_text(
+        "[default]\n"
+        f"credential_process = {shlex.quote(sys.executable)} "
+        f"{shlex.quote(str(helper))}\n"
+    )
+
+    session = make_session(rsa_pem, region=region, use_fips_endpoint=use_fips_endpoint)
+
+    assert session.endpoint == expected
+    assert not ran.exists(), "credential_process ran during endpoint resolution"
 
 
 # --------------------------------------------------------------------------

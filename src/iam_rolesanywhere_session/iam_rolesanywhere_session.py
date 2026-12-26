@@ -24,6 +24,7 @@ from typing import Dict, List, Literal, Optional, TypedDict, Union
 from urllib.parse import urlsplit
 
 from boto3.session import Session
+from botocore import UNSIGNED
 from botocore.auth import SIGV4_TIMESTAMP, SigV4Auth
 from botocore.awsrequest import AWSRequest, AWSResponse
 from botocore.config import Config
@@ -168,7 +169,8 @@ def _resolve_endpoint(
     Resolution is delegated to botocore by constructing a throwaway client, so
     that FIPS endpoints and the non-commercial partitions (``aws-cn``,
     ``aws-us-gov``, the ISO partitions) stay correct without reimplementing the
-    endpoint ruleset here. No credentials are required, requested, or used.
+    endpoint ruleset here. The client is unsigned, so no credentials are
+    required, resolved, or used.
 
     Falls back to the commercial partition suffix when botocore does not know
     the service, which can happen if ``service_name`` has been overridden.
@@ -203,9 +205,17 @@ def _resolve_endpoint(
                 sorted(r for r in supported if not r.startswith("fips-")),
             )
 
-    # Only pass a config when FIPS is explicitly requested, so that the
+    # A signed client walks the default credential chain as it is created,
+    # and that chain runs the profile's credential_process. When that process
+    # is built on this package, it would start itself again, without bound.
+    #
+    # Only set use_fips_endpoint when FIPS is explicitly requested, so that the
     # AWS_USE_FIPS_ENDPOINT environment variable and shared config keep working.
-    config = Config(use_fips_endpoint=True) if use_fips_endpoint else None
+    config = (
+        Config(signature_version=UNSIGNED, use_fips_endpoint=True)
+        if use_fips_endpoint
+        else Config(signature_version=UNSIGNED)
+    )
     try:
         client = get_botocore_session().create_client(
             service_name, region_name=region_name, config=config
