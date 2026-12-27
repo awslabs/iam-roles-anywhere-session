@@ -528,6 +528,41 @@ def test_configured_fips_in_a_region_without_a_fips_endpoint_is_rejected(
         make_session(rsa_pem, region="eu-central-1")
 
 
+@pytest.fixture(params=["environment", "shared config"])
+def dualstack_configured(request, aws_config, monkeypatch):
+    """Dual-stack enabled the way every botocore client picks it up."""
+    if request.param == "environment":
+        monkeypatch.setenv("AWS_USE_DUALSTACK_ENDPOINT", "true")
+    else:
+        aws_config.write_text("[default]\nuse_dualstack_endpoint = true\n")
+
+
+@pytest.mark.parametrize(
+    "region,use_fips_endpoint,expected",
+    [
+        ("eu-central-1", False, "rolesanywhere.eu-central-1.api.aws"),
+        ("us-east-1", True, "rolesanywhere-fips.us-east-1.api.aws"),
+        ("cn-north-1", False, "rolesanywhere.cn-north-1.api.amazonwebservices.com.cn"),
+    ],
+)
+def test_configured_dualstack_endpoint_is_resolved(
+    rsa_pem, dualstack_configured, region, use_fips_endpoint, expected
+):
+    """The dual-stack name is the only one with IPv6 addresses."""
+    session = make_session(rsa_pem, region=region, use_fips_endpoint=use_fips_endpoint)
+    assert session.endpoint == expected
+
+
+def test_switching_to_a_dualstack_profile_is_not_hidden_by_the_cache(
+    rsa_pem, aws_config, monkeypatch
+):
+    aws_config.write_text("[default]\n\n[profile v6]\nuse_dualstack_endpoint = true\n")
+    assert make_session(rsa_pem).endpoint == "rolesanywhere.eu-central-1.amazonaws.com"
+
+    monkeypatch.setenv("AWS_PROFILE", "v6")
+    assert make_session(rsa_pem).endpoint == "rolesanywhere.eu-central-1.api.aws"
+
+
 def test_explicit_endpoint_reads_no_configuration(rsa_pem, aws_config, monkeypatch):
     monkeypatch.setenv("AWS_PROFILE", "missing")
     session = make_session(rsa_pem, endpoint="rolesanywhere.example")
