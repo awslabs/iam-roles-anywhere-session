@@ -18,6 +18,7 @@ import base64
 import hashlib
 import json
 import logging
+import os
 from datetime import datetime, timezone
 from functools import lru_cache
 from typing import Dict, List, Literal, Optional, TypedDict, Union
@@ -28,10 +29,17 @@ from botocore.auth import SIGV4_TIMESTAMP, SigV4Auth
 from botocore.awsrequest import AWSRequest, AWSResponse
 from botocore.config import Config
 from botocore.credentials import DeferredRefreshableCredentials
-from botocore.exceptions import BotoCoreError
+from botocore.endpoint_provider import EndpointProvider
+from botocore.exceptions import InvalidConfigError
 from botocore.httpsession import URLLib3Session
 from botocore.loaders import create_loader
+from botocore.session import Session as BotocoreSession
 from botocore.session import get_session as get_botocore_session
+from botocore.utils import (
+    is_valid_endpoint_url,
+    is_valid_ipv6_endpoint_url,
+    validate_region_name,
+)
 from cryptography import x509
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import serialization
@@ -158,33 +166,108 @@ def _fips_regions(service_name: str) -> frozenset:
     return frozenset(regions)
 
 
+def _configured_endpoint(config: BotocoreSession, service_name: str) -> Optional[str]:
+    """The endpoint botocore clients of the service are configured with.
+
+    Looked up in botocore's order: ``AWS_ENDPOINT_URL_<SERVICE>``,
+    ``AWS_ENDPOINT_URL``, ``endpoint_url`` for the service in the profile's
+    ``services`` section, then the profile's own ``endpoint_url``.
+    ``AWS_IGNORE_CONFIGURED_ENDPOINT_URLS`` and the profile's
+    ``ignore_configured_endpoint_urls`` turn the lookup off. botocore's
+    implementation, ``ConfiguredEndpointProvider``, is documented as private,
+    so the order is reproduced here, and the tests check it against botocore.
+
+    As with a botocore client, the URL must pass botocore's endpoint URL check;
+    only its host and port are kept.
+
+    Args:
+        config (botocore.session.Session): Session to read the configuration
+            from.
+        service_name (str): Service identifier, normally ``rolesanywhere``.
+
+    Raises:
+        ValueError: The configured endpoint fails botocore's check.
+        botocore.exceptions.InvalidConfigError: The lookup reached the
+            ``services`` section the profile names, and it does not exist.
+
+    Returns:
+        Optional[str]: ``host[:port]``, or None when none is configured.
+    """
+
+    if config.get_config_variable("ignore_configured_endpoint_urls"):
+        return None
+
+    key = service_name.replace("-", "_")
+    scoped = config.get_scoped_config()
+    section = scoped.get("services")
+
+    def from_services_section() -> Optional[str]:
+        if section is None:
+            return None
+        services = config.full_config.get("services", {}).get(section)
+        if not services:
+            raise InvalidConfigError(
+                error_msg="The profile is configured to use the services section "
+                f'but the "{section}" services configuration does not exist.'
+            )
+        return services.get(key, {}).get("endpoint_url")
+
+    lookups = (
+        lambda: os.environ.get(f"AWS_ENDPOINT_URL_{key.upper()}"),
+        lambda: os.environ.get("AWS_ENDPOINT_URL"),
+        from_services_section,
+        lambda: scoped.get("endpoint_url"),
+    )
+    for lookup in lookups:
+        url = lookup()
+        if url:
+            if not (is_valid_endpoint_url(url) or is_valid_ipv6_endpoint_url(url)):
+                raise ValueError(f"Invalid endpoint: {url}")
+            return urlsplit(url).netloc
+    return None
+
+
 @lru_cache(maxsize=None)
 def _resolve_endpoint(
-    service_name: str, region_name: str, use_fips_endpoint: bool = False
+    service_name: str,
+    region_name: str,
+    use_fips_endpoint: bool = False,
+    use_dualstack_endpoint: bool = False,
 ) -> str:
     """Resolve the service hostname for a region, honouring AWS partitions.
 
-    Resolution is delegated to botocore by constructing a throwaway client, so
-    that FIPS endpoints and the non-commercial partitions (``aws-cn``,
-    ``aws-us-gov``, the ISO partitions) stay correct without reimplementing the
-    endpoint ruleset here. No credentials are required, requested, or used.
-
-    Falls back to the commercial partition suffix when botocore does not know
-    the service, which can happen if ``service_name`` has been overridden.
+    The service's endpoint ruleset is evaluated with botocore's
+    :class:`~botocore.endpoint_provider.EndpointProvider`, as a botocore client
+    would, so that FIPS, dual-stack and the non-commercial partitions
+    (``aws-cn``, ``aws-us-gov``, the ISO partitions) stay correct without
+    reimplementing the ruleset here. No client is created, so the credential
+    chain is not consulted, and neither is any configuration: the caller
+    passes it in (see :func:`_default_endpoint`).
 
     Args:
         service_name (str): Service identifier, normally ``rolesanywhere``.
         region_name (str): Region in which IAM Roles Anywhere is configured.
         use_fips_endpoint (bool): Request the FIPS 140-3 validated endpoint.
+        use_dualstack_endpoint (bool): Request the dual-stack (IPv4 and IPv6)
+            endpoint.
 
     Raises:
         UnsupportedFipsEndpointError: FIPS was requested in a region without a
             FIPS endpoint. botocore would otherwise synthesise a hostname that
             does not resolve.
+        botocore.exceptions.InvalidRegionError: ``region_name`` is not a valid
+            region name, and so must not become part of a hostname.
+        botocore.exceptions.UnknownServiceError: botocore has no model of
+            ``service_name``. Such a service needs an explicit endpoint.
 
     Returns:
         str: Hostname to call, without scheme or path.
     """
+
+    # region_name becomes part of the hostname, so anything that is not a
+    # region name, such as "evil.example/x", must stop here, before any code
+    # path can build a URL from it.
+    validate_region_name(region_name)
 
     if use_fips_endpoint:
         supported = _fips_regions(service_name)
@@ -195,16 +278,48 @@ def _resolve_endpoint(
                 sorted(r for r in supported if not r.startswith("fips-")),
             )
 
-    # Only pass a config when FIPS is explicitly requested, so that the
-    # AWS_USE_FIPS_ENDPOINT environment variable and shared config keep working.
-    config = Config(use_fips_endpoint=True) if use_fips_endpoint else None
-    try:
-        client = get_botocore_session().create_client(
-            service_name, region_name=region_name, config=config
-        )
-    except BotoCoreError:
-        return f"{service_name}.{region_name}.amazonaws.com"
-    return urlsplit(client.meta.endpoint_url).netloc
+    loader = create_loader()
+    ruleset = loader.load_service_model(service_name, "endpoint-rule-set-1")
+    provider = EndpointProvider(ruleset, loader.load_data("partitions"))
+    endpoint = provider.resolve_endpoint(
+        Region=region_name,
+        UseFIPS=use_fips_endpoint,
+        UseDualStack=use_dualstack_endpoint,
+    )
+    return urlsplit(endpoint.url).netloc
+
+
+def _default_endpoint(
+    service_name: str, region_name: str, use_fips_endpoint: bool
+) -> str:
+    """The endpoint for a session constructed without one.
+
+    An endpoint configured for botocore clients of the service wins, and FIPS
+    and dual-stack then do not apply, as in botocore and as with the endpoint
+    argument (see :func:`_configured_endpoint`). Otherwise the endpoint is
+    resolved for the region.
+
+    FIPS is enabled by the argument, ``AWS_USE_FIPS_ENDPOINT`` or the profile's
+    ``use_fips_endpoint``, and dual-stack by ``AWS_USE_DUALSTACK_ENDPOINT`` or
+    the profile's ``use_dualstack_endpoint``, the settings every botocore
+    client honours. Everything is read from one botocore session.
+
+    Args:
+        service_name (str): Service identifier, normally ``rolesanywhere``.
+        region_name (str): Region in which IAM Roles Anywhere is configured.
+        use_fips_endpoint (bool): FIPS requested by argument.
+
+    Returns:
+        str: Hostname to call, without scheme or path.
+    """
+
+    config = get_botocore_session()
+    return _configured_endpoint(config, service_name) or _resolve_endpoint(
+        service_name,
+        region_name,
+        use_fips_endpoint or bool(config.get_config_variable("use_fips_endpoint")),
+        bool(config.get_config_variable("use_dualstack_endpoint")),
+    )
 
 
 def _validate_session_duration(session_duration: int) -> int:
@@ -313,7 +428,7 @@ class IAMRolesAnywhereSession:
         self.session_duration = _validate_session_duration(session_duration)
         self.region_name = region
         self.service_name = service_name
-        self.endpoint = endpoint or _resolve_endpoint(
+        self.endpoint = endpoint or _default_endpoint(
             service_name, region, use_fips_endpoint
         )
 

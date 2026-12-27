@@ -36,8 +36,8 @@ classifiers = [
 ]
 
 dependencies = [
-    "boto3>=1.24.55",
-    "botocore>=1.27.55",
+    "boto3>=1.34.2",
+    "botocore>=1.34.2",
     "cryptography>=37.0.4",
 ]
 
