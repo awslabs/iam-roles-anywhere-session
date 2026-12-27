@@ -29,7 +29,6 @@ from botocore.auth import SIGV4_TIMESTAMP, SigV4Auth
 from botocore.awsrequest import AWSRequest, AWSResponse
 from botocore.config import Config
 from botocore.credentials import DeferredRefreshableCredentials
-from botocore.exceptions import UnknownServiceError
 from botocore.httpsession import URLLib3Session
 from botocore.loaders import create_loader
 from botocore.session import get_session as get_botocore_session
@@ -172,9 +171,6 @@ def _resolve_endpoint(
     endpoint ruleset here. The client is unsigned, so no credentials are
     required, resolved, or used.
 
-    Falls back to the commercial partition suffix when botocore does not know
-    the service, which can happen if ``service_name`` has been overridden.
-
     Args:
         service_name (str): Service identifier, normally ``rolesanywhere``.
         region_name (str): Region in which IAM Roles Anywhere is configured.
@@ -186,6 +182,8 @@ def _resolve_endpoint(
             does not resolve.
         botocore.exceptions.InvalidRegionError: ``region_name`` is not a valid
             region name, and so must not become part of a hostname.
+        botocore.exceptions.UnknownServiceError: botocore has no model of
+            ``service_name``. Such a service needs an explicit endpoint.
         botocore.exceptions.BotoCoreError: Any other failure to create the
             client, such as ``ProfileNotFound`` when ``AWS_PROFILE`` names a
             profile that does not exist.
@@ -219,12 +217,9 @@ def _resolve_endpoint(
         if use_fips_endpoint
         else Config(signature_version=UNSIGNED)
     )
-    try:
-        client = get_botocore_session().create_client(
-            service_name, region_name=region_name, config=config
-        )
-    except UnknownServiceError:
-        return f"{service_name}.{region_name}.amazonaws.com"
+    client = get_botocore_session().create_client(
+        service_name, region_name=region_name, config=config
+    )
     return urlsplit(client.meta.endpoint_url).netloc
 
 

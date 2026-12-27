@@ -9,7 +9,8 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 from botocore.awsrequest import AWSRequest
-from botocore.exceptions import InvalidRegionError, ProfileNotFound
+from botocore.exceptions import InvalidRegionError, ProfileNotFound, UnknownServiceError
+from botocore.loaders import Loader
 
 import iam_rolesanywhere_session
 from conftest import ARNS
@@ -468,9 +469,42 @@ def test_missing_profile_is_reported(rsa_pem, aws_config, monkeypatch):
         make_session(rsa_pem)
 
 
-def test_unknown_service_falls_back_to_the_commercial_suffix(rsa_pem, aws_config):
-    session = make_session(rsa_pem, service_name="nosuchservice")
-    assert session.endpoint == "nosuchservice.eu-central-1.amazonaws.com"
+@pytest.mark.parametrize("service_name", ["nosuchservice", "evil.example/x"])
+def test_unknown_service_is_reported(rsa_pem, aws_config, service_name):
+    """A guessed "<service>.<region>.amazonaws.com" is not the endpoint, and
+    "evil.example/x" used to send CreateSession to evil.example."""
+    with pytest.raises(UnknownServiceError):
+        make_session(rsa_pem, service_name=service_name)
+
+
+def test_unknown_service_works_with_an_explicit_endpoint(rsa_pem, aws_config):
+    session = make_session(
+        rsa_pem, service_name="nosuchservice", endpoint="rolesanywhere.example"
+    )
+    assert session.endpoint == "rolesanywhere.example"
+
+
+@pytest.fixture
+def without_rolesanywhere_data(monkeypatch):
+    """botocore without its rolesanywhere data, as packaging tools that trim
+    botocore/data leave it; endpoints.json stays."""
+    original = Loader.list_available_services
+
+    def list_available_services(self, type_name):
+        return [s for s in original(self, type_name) if s != "rolesanywhere"]
+
+    monkeypatch.setattr(Loader, "list_available_services", list_available_services)
+
+
+@pytest.mark.parametrize(
+    "region,use_fips_endpoint", [("us-east-1", True), ("cn-north-1", False)]
+)
+def test_missing_service_data_is_reported(
+    rsa_pem, aws_config, without_rolesanywhere_data, region, use_fips_endpoint
+):
+    """A guess would drop FIPS, and the aws-cn suffix."""
+    with pytest.raises(UnknownServiceError):
+        make_session(rsa_pem, region=region, use_fips_endpoint=use_fips_endpoint)
 
 
 # --------------------------------------------------------------------------
